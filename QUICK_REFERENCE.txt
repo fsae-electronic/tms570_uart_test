@@ -1,0 +1,278 @@
+/**
+ * DIAGRAMA RÁPIDO: INTERRUPCIONES SCI EN TMS570LS1224
+ * =====================================================
+ */
+
+/*
+ * ┌──────────────────────────────────────────────────────────────────┐
+ * │                  FLUJO COMPLETO DE INTERRUPCIONES                │
+ * └──────────────────────────────────────────────────────────────────┘
+ *
+ *
+ *  USUARIO (Terminal Serial)
+ *       │
+ *       │ Escribe: "ABC\n"
+ *       ↓
+ *  PUERTO RX (Pin 12 del TMS570)
+ *       │
+ *       │ (Cada carácter que llega)
+ *       ↓
+ *  ┌─────────────────────────────────┐
+ *  │  SCI Register: RD (Receive Data)│
+ *  │     Carácter en buffer HW       │
+ *  └────────────┬────────────────────┘
+ *               │
+ *               │ ¿SCI_RX_INT habilitada?
+ *               ↓
+ *  ┌────────────────────────────────────┐
+ *  │  FLR |= SCI_RX_INT (bit 9)        │  ← Flag Register
+ *  │  CPU detecta la interrupción      │
+ *  └────────────┬─────────────────────┘
+ *               │
+ *               │ CPU salta a ISR
+ *               ↓
+ *  ┌──────────────────────────────────────────┐
+ *  │  ISR: sciNotification(sci, flags)       │
+ *  │      (en notification.c)                │
+ *  │                                         │
+ *  │  if (flags & SCI_RX_INT) {            │
+ *  │      data = sciReceiveByte(sci);      │  ← Lee RD
+ *  │      rxBuf.buffer[head] = data;       │  ← Almacena
+ *  │      rxBuf.count++;                   │  ← Incrementa contador
+ *  │  }                                    │
+ *  └────────────┬─────────────────────────┘
+ *               │
+ *               │ Retorna de ISR
+ *               ↓
+ *  ┌──────────────────────────────────────────┐
+ *  │  APLICACIÓN (main loop en sys_main.c)   │
+ *  │                                         │
+ *  │  while (1) {                           │
+ *  │      if (uart_readByte(&data)) {      │  ← Lee buffer
+ *  │          uart_writeByte(data);        │  ← Echo
+ *  │          gioToggleBit(...);           │  ← Toggle LED
+ *  │      }                                │
+ *  │  }                                    │
+ *  └────────────┬─────────────────────────┘
+ *               │
+ *               │ uart_writeByte() agrega a txBuf
+ *               │ Si no hay TX en progreso, activa interrupt
+ *               ↓
+ *  ┌────────────────────────────────────┐
+ *  │  TX Buffer Queue                   │
+ *  │  ┌──────────────────────────┐     │
+ *  │  │ 'A' ┃ 'B' ┃ 'C' ┃ LF ┃ │    │
+ *  │  └──────────────────────────┘     │
+ *  │  count = 4, txActive = 1          │
+ *  └────────────┬─────────────────────┘
+ *               │
+ *               │ sciREG->SETINT |= SCI_TX_INT
+ *               │
+ *               ↓
+ *  ┌────────────────────────────────────┐
+ *  │  TD Register (Transmit Data)       │
+ *  │  sciREG->TD = 'A';                 │  ← Escribe primer byte
+ *  │  (SCI comienza a enviar)           │
+ *  └────────────┬─────────────────────┘
+ *               │
+ *               │ Cuando TD está vacío (byte enviado)
+ *               │ FLR |= SCI_TX_INT
+ *               ↓
+ *  ┌────────────────────────────────────┐
+ *  │  ISR: sciNotification() nuevamente │
+ *  │      flags = SCI_TX_INT            │
+ *  │                                    │
+ *  │  if (flags & SCI_TX_INT) {       │
+ *  │      if (txBuf.count > 0) {      │
+ *  │          data = txBuf.read();    │  ← Siguiente byte
+ *  │          TD = data;              │  ← Enviar 'B'
+ *  │      } else {                    │
+ *  │          txActive = 0;           │  ← Fin de TX
+ *  │          CLEARINT = TX_INT;      │  ← Deshabilitar
+ *  │      }                           │
+ *  │  }                               │
+ *  └────────────┬─────────────────────┘
+ *               │
+ *               │ Se repite para 'C' y LF
+ *               ↓
+ *  ┌────────────────────────────────────┐
+ *  │  PUERTO TX (Pin 13 del TMS570)     │
+ *  │  Envía: "ABC\n" bit por bit       │
+ *  └────────────┬─────────────────────┘
+ *               │
+ *               │
+ *               ↓
+ *  ┌───────────────────────────────────┐
+ *  │  Terminal Serial (Usuario)        │
+ *  │  Recibe: "ABC\n"                  │
+ *  └───────────────────────────────────┘
+ *
+ *
+ * ═════════════════════════════════════════════════════════════════
+ * RESUMEN: COMPONENTES CLAVE
+ * ═════════════════════════════════════════════════════════════════
+ *
+ *  1. HARDWARE (Registros del SCI)
+ *     ├─ RD:    Receive Data (lectura)
+ *     ├─ TD:    Transmit Data (escritura)
+ *     ├─ FLR:   Flag Register (qué interrupción se disparó)
+ *     ├─ GCR0:  Control reset
+ *     ├─ GCR1:  Control enable
+ *     ├─ SETINT:   Habilitar interrupciones
+ *     └─ CLEARINT: Deshabilitar interrupciones
+ *
+ *  2. DRIVER (HAL de Texas Instruments)
+ *     ├─ sciInit():              Inicializa SCI
+ *     ├─ sciEnableNotification(): Habilita interrupts
+ *     ├─ sciReceiveByte():        Lee RD
+ *     └─ sciSendByte():           Escribe TD
+ *
+ *  3. CALLBACK (Ejecutado automáticamente por CPU)
+ *     └─ sciNotification(sci, flags)  [en notification.c]
+ *        └─ Maneja qué interrupción se disparó
+ *
+ *  4. APLICACIÓN (Tu código)
+ *     ├─ uart_readByte():   Lee buffer RX
+ *     ├─ uart_writeByte():  Escribe buffer TX
+ *     ├─ Procesa datos
+ *     └─ Toma decisiones
+ *
+ *
+ * ═════════════════════════════════════════════════════════════════
+ * DIFERENCIA: POLLING vs INTERRUPCIONES
+ * ═════════════════════════════════════════════════════════════════
+ *
+ *  POLLING (Antiguo - CPU espera activamente):
+ *  ─────────────────────────────────────────
+ *
+ *    while (1) {
+ *        if (FLR & SCI_RX_INT) {        // ← CPU ESPERANDO aquí
+ *            data = RD;                 //   Consumiendo ciclos
+ *            process(data);
+ *        }
+ *        // Si no hay dato, desperdicia ciclos
+ *    }
+ *
+ *  ❌ Problema: CPU siempre activa, alto consumo energía
+ *
+ *
+ *  INTERRUPCIONES (Moderno - CPU hace otras cosas):
+ *  ─────────────────────────────────────────────────
+ *
+ *    /* Aplicación ocupa CPU en cosas útiles */
+ *    while (1) {
+ *        process_other_stuff();
+ *    }
+ *
+ *    /* CUANDO llega dato RX */
+ *    ┌─────────────────────────────────
+ *    │ ISR automática:
+ *    │   data = RD;
+ *    │   buffer.write(data);
+ *    │   return;  ← A lo que estabas haciendo
+ *    └─────────────────────────────────
+ *
+ *  ✅ Ventaja: CPU aprovecha tiempo, bajo consumo
+ *
+ *
+ * ═════════════════════════════════════════════════════════════════
+ * CONFIGURACIÓN MÍNIMA PARA TRABAJAR
+ * ═════════════════════════════════════════════════════════════════
+ *
+ *  En main():
+ *  ──────────
+ *
+ *    sciInit();                                      // Init SCI
+ *    sciEnableNotification(sciREG,                   // Enable RX
+ *        (uint32)SCI_RX_INT | 
+ *        (uint32)SCI_TX_INT);                        // Enable TX
+ *
+ *
+ *  En notification.c:
+ *  ──────────────────
+ *
+ *    void sciNotification(sciBASE_t *sci, uint32 flags)
+ *    {
+ *        if (flags & SCI_RX_INT) {
+ *            /* Leer dato */
+ *            uint32 data = sciReceiveByte(sci);
+ *            /* Guardar en buffer */
+ *            rxBuf.write(data);
+ *        }
+ *
+ *        if (flags & SCI_TX_INT) {
+ *            /* Enviar próximo byte */
+ *            if (txBuf.count > 0) {
+ *                sci->TD = txBuf.read();
+ *            }
+ *        }
+ *    }
+ *
+ *
+ *  En aplicación:
+ *  ──────────────
+ *
+ *    while (1) {
+ *        uint8 data;
+ *        if (uart_readByte(&data)) {
+ *            uart_writeByte(data);  // Echo
+ *        }
+ *    }
+ *
+ *
+ * ═════════════════════════════════════════════════════════════════
+ * TABLA DE VALORES: INTERRUPCIONES SCI
+ * ═════════════════════════════════════════════════════════════════
+ *
+ *  Nombre              Valor         Significado
+ *  ────────────────────────────────────────────────────────────
+ *  SCI_RX_INT          0x00000200    Dato recibido disponible
+ *  SCI_TX_INT          0x00000100    Buffer TX listo
+ *  SCI_FE_INT          0x04000000    Error de framing
+ *  SCI_OE_INT          0x02000000    Buffer desbordado (overrun)
+ *  SCI_PE_INT          0x01000000    Error de paridad
+ *  SCI_BREAK_INT       0x00000001    Detección de BREAK
+ *  SCI_WAKE_INT        0x00000002    Wakeup (LIN mode)
+ *
+ *  Usar con sciEnableNotification():
+ *  ─────────────────────────────────
+ *
+ *    sciEnableNotification(sciREG, (uint32)SCI_RX_INT);
+ *    // o
+ *    sciEnableNotification(sciREG, (uint32)SCI_RX_INT |
+ *                                  (uint32)SCI_TX_INT |
+ *                                  (uint32)SCI_FE_INT);
+ *
+ *
+ * ═════════════════════════════════════════════════════════════════
+ * BENCHMARKS APROXIMADOS
+ * ═════════════════════════════════════════════════════════════════
+ *
+ *  Operación               Tiempo (μs)     Ciclos @ 80MHz
+ *  ───────────────────────────────────────────────────
+ *  sciReceiveByte()        < 1             < 80
+ *  sciSendByte()           < 1             < 80
+ *  uart_readByte()         < 2             < 160
+ *  uart_writeByte()        < 3             < 240
+ *  ISR entry/exit          ~1              ~80
+ *  Context switch          ~5              ~400
+ *
+ *  Latencia máxima RX:     ~50 μs (tiempo hasta procesar dato)
+ *
+ *
+ * ═════════════════════════════════════════════════════════════════
+ * REFERENCIAS RÁPIDAS
+ * ═════════════════════════════════════════════════════════════════
+ *
+ *  Archivo                  Propósito
+ *  ───────────────────────────────────────────────────────
+ *  sys_main.c               API UART + buffers + main()
+ *  notification.c           ISR handler (sciNotification)
+ *  sci.c / sci.h            Driver HAL SCI
+ *  sys_core.h               Control ARM (_disable_IRQ, etc)
+ *  uart_examples.c          Ejemplos de uso
+ *  UART_INTERRUPTS_GUIDE    Documentación técnica completa
+ *
+ *
+ * ═════════════════════════════════════════════════════════════════
+ */
